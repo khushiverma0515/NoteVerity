@@ -300,10 +300,12 @@ with right:
                 "⚠️ No currency detected. Make sure the lighting is sufficient "
                 "and hold the currency note closer to the camera."
             )
+            speak("No currency detected. Make sure the lighting is sufficient and hold the currency note closer to the camera.")
 
         else:
             # ❌ Nothing that looks like a note at all
             slot.error("❌ No currency note detected.")
+            speak("No currency note detected.")
 
 # --------------------------------------------------
 # FOOTER
