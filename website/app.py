@@ -7,7 +7,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 import torch
 import torch.nn as nn
-from PIL import Image
+from PIL import Image, ImageOps
 from torchvision import transforms
 from torchvision.models import resnet18
 from ultralytics import YOLO
@@ -17,11 +17,7 @@ from ultralytics import YOLO
 # --------------------------------------------------
 BASE_DIR       = Path(__file__).resolve().parent.parent
 MODEL_DIR      = BASE_DIR / "model"
-MIN_DENOM_CONF  = 60.0   # minimum % to count as a valid detection
-MIN_BOX_AREA_PC = 5.0    # note must cover ≥5% of frame
-# Indian notes are ~1.9–2.6× wider than tall; allow 1.3–4.0 for perspective distortion
-NOTE_AR_MIN     = 1.3
-NOTE_AR_MAX     = 4.0
+MIN_DENOM_CONF = 60.0   # minimum % to count as a valid currency detection
 
 # --------------------------------------------------
 # PAGE CONFIG
@@ -60,6 +56,23 @@ denomination_model, authenticity_model, transform = load_models()
 # --------------------------------------------------
 # INFERENCE
 # --------------------------------------------------
+def _collect_candidates(img: Image.Image) -> list[dict]:
+    """Run YOLO at imgsz=640 and return candidate detections above 25%."""
+    with torch.inference_mode():
+        results = denomination_model.predict(
+            img, conf=0.25, verbose=False, imgsz=640, device="cpu"
+        )
+    candidates = []
+    for result in results:
+        for box in result.boxes:
+            class_id = int(box.cls.item())
+            candidates.append({
+                "denomination": str(result.names[class_id]),
+                "confidence":   round(float(box.conf.item()) * 100, 2),
+            })
+    return candidates
+
+
 def run_inference(image_bytes: bytes) -> dict:
     """
     Returns a dict with keys:
@@ -68,61 +81,39 @@ def run_inference(image_bytes: bytes) -> dict:
       authenticity, authenticity_confidence
     """
     try:
-        image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        image = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes))).convert("RGB")
     except Exception:
         return {"status": "error", "denomination_detections": [],
                 "authenticity": "UNCERTAIN", "authenticity_confidence": 0.0}
 
     img_w, img_h = image.width, image.height
-    img_area = img_w * img_h
 
-    # Use low YOLO threshold so we see ALL candidates and decide ourselves
-    with torch.inference_mode():
-        results = denomination_model.predict(
-            image, conf=0.25, verbose=False, imgsz=640, device="cpu"
-        )
+    # Pass 1: full frame (best for laptop webcams & close-up notes)
+    candidates = _collect_candidates(image)
+    auth_image = image
 
-    detections   = []   # passed all filters → genuine note
-    unclear_seen = False  # something note-like found but not confident / too far
+    # Pass 2: on portrait/square phone captures (where top/bottom is extra background),
+    # also scan the center landscape band if full frame didn't hit MIN_DENOM_CONF
+    best_full = max((c["confidence"] for c in candidates), default=0.0)
+    if best_full < MIN_DENOM_CONF and img_h >= img_w * 0.9:
+        mid_crop = image.crop((0, int(img_h * 0.20), img_w, int(img_h * 0.80)))
+        mid_candidates = _collect_candidates(mid_crop)
+        best_mid = max((c["confidence"] for c in mid_candidates), default=0.0)
+        if best_mid > best_full:
+            candidates = mid_candidates
+            auth_image = mid_crop
 
-    for result in results:
-        for box in result.boxes:
-            conf_pct = round(float(box.conf.item()) * 100, 2)
-            x1, y1, x2, y2 = box.xyxy[0].tolist()
-            w = x2 - x1
-            h = y2 - y1
-            box_area_pc  = (w * h / img_area) * 100
-            aspect_ratio = w / max(h, 1)
+    detections   = [c for c in candidates if c["confidence"] >= MIN_DENOM_CONF]
+    unclear_seen = len(candidates) > 0 and not detections
 
-            # ── SHAPE FILTER ──────────────────────────────────────────────
-            # Indian notes are ~1.9–2.6:1 wide; allow generous range for tilt
-            if not (NOTE_AR_MIN <= aspect_ratio <= NOTE_AR_MAX):
-                continue   # wrong shape → not a note (catches credit cards held straight)
-
-            # ── SIZE FILTER ───────────────────────────────────────────────
-            if box_area_pc < MIN_BOX_AREA_PC:
-                unclear_seen = True   # note-shaped but too small / far away
-                continue
-
-            # ── CONFIDENCE FILTER ─────────────────────────────────────────
-            if conf_pct < MIN_DENOM_CONF:
-                unclear_seen = True   # note-shaped, right size, but model unsure
-                continue
-
-            class_id = int(box.cls.item())
-            detections.append({
-                "denomination": str(result.names[class_id]),
-                "confidence":   conf_pct,
-            })
-
-    # ── NOTHING PASSED ALL FILTERS ────────────────────────────────────────
+    # ── NOTHING PASSED CONFIDENCE THRESHOLD ───────────────────────────────
     if not detections:
         status = "unclear" if unclear_seen else "no_note"
         return {"status": status, "denomination_detections": [],
                 "authenticity": "UNCERTAIN", "authenticity_confidence": 0.0}
 
     # ── RUN AUTHENTICITY ON CONFIRMED NOTE ────────────────────────────────
-    tensor = transform(image).unsqueeze(0)
+    tensor = transform(auth_image).unsqueeze(0)
     with torch.no_grad():
         probs   = torch.softmax(authenticity_model(tensor), dim=1)[0]
     classes = ["fake", "real"]
@@ -247,7 +238,9 @@ left, right = st.columns([1.2, 0.85], gap="large")
 
 with left:
     st.markdown("#### 📷 Live webcam scanner")
-    st.caption("Hold the note **close to the camera so it fills the frame**, then tap **Take Photo**.")
+    st.caption(
+        "Hold the note **horizontally and close** so it fills the frame (on phones, switch to the rear camera using the flip icon), then tap **Take Photo**."
+    )
 
     # facing_mode="environment" → back camera on phones, webcam on laptop
     img = st.camera_input(
